@@ -9,6 +9,9 @@ urlFragment: ms-identity-python-webapp
 ---
 # Integrating Microsoft Entra ID with a Python web application written in Flask
 
+> [!IMPORTANT]
+> This repository is deprecated and frozen. No new feature work is planned. Use the maintained [Flask web app sample in ms-identity-docs-code-python](https://github.com/Azure-Samples/ms-identity-docs-code-python/tree/main/flask-web-app) for new development.
+
 This is a multi-purpose [Flask](https://flask.palletsprojects.com/en/3.0.x/) web app sample.
 Write your app like this once, and the same implementation will support 4x2=8 scenarios.
 
