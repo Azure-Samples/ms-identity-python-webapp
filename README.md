@@ -171,6 +171,9 @@ to pick up other minor details, such as how to modify `app.py` accordingly,
 and how to add templates for the new view (and for the existing `index()` view).
 
 
+For CI coverage, dependency updates, and the protected test lab, see the
+[maintenance runbook](docs/maintenance-harness.md).
+
 ## Contributing
 
 If you find a bug in the sample, please raise the issue on [GitHub Issues](../../issues).

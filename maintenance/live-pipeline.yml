@@ -1,0 +1,123 @@
+# Queue from protected main, never from PR YAML. Both connections and the
+# variable group require external main-only branch checks (see runbook).
+trigger: none
+pr: none
+parameters:
+  - name: pr
+    type: number
+  - name: head
+    type: string
+pool:
+  vmImage: ubuntu-22.04
+stages:
+  - stage: Inspect
+    jobs:
+      - job: Head
+        steps:
+          - checkout: self
+            persistCredentials: false
+          - bash: |
+              set -euo pipefail
+              test "$BUILD_SOURCEBRANCH" = refs/heads/main
+              [[ "$HEAD" =~ ^[0-9a-f]{40}$ && "$PR" =~ ^[1-9][0-9]*$ ]]
+              case "$BUILD_REPOSITORY_NAME" in
+                Azure-Samples/ms-identity-python-webapp) bot=id4s-sample-maintenance-automation ;;
+                hossnrabbit/ms-identity-python-webapp) bot=id4s-sample-maintenance-fork-test ;;
+                *) exit 1 ;;
+              esac
+              curl -fsS "https://api.github.com/repos/$BUILD_REPOSITORY_NAME/pulls/$PR" |
+                jq -e --arg sha "$HEAD" --arg repo "$BUILD_REPOSITORY_NAME" --arg bot "$bot[bot]" \
+                  '.state=="open" and .base.ref=="main" and .head.repo.full_name==$repo and
+                   .head.sha==$sha and .user.login==$bot' >/dev/null
+              echo "##vso[task.setvariable variable=sha;isOutput=true]$HEAD"
+            name: verified
+            env:
+              HEAD: ${{ parameters.head }}
+              PR: ${{ parameters.pr }}
+      - job: Pending
+        pool: server
+        dependsOn: Head
+        variables:
+          sha: $[ dependencies.Head.outputs['verified.sha'] ]
+        steps:
+          - task: InvokeRESTAPI@1
+            inputs:
+              connectionType: connectedServiceName
+              serviceConnection: maintenance-commit-status
+              method: POST
+              headers: '{"Content-Type":"application/json"}'
+              urlSuffix: statuses/$(sha)
+              body: '{"state":"pending","context":"maintenance/live-graph","target_url":"$(System.CollectionUri)$(System.TeamProjectId)/_build/results?buildId=$(Build.BuildId)"}'
+  - stage: Live
+    dependsOn: Inspect
+    jobs:
+      - deployment: Graph
+        environment: maintenance-live
+        variables:
+          - group: maintenance-live-vault
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+                - checkout: self
+                  persistCredentials: false
+                  fetchDepth: 0
+                - task: UsePythonVersion@0
+                  inputs:
+                    versionSpec: '3.12'
+                - bash: |
+                    set -euo pipefail
+                    git fetch --no-tags "https://github.com/$BUILD_REPOSITORY_NAME.git" "refs/pull/$PR/head"
+                    test "$(git rev-parse FETCH_HEAD)" = "$HEAD"
+                    test "$(git rev-parse "$HEAD^")" = "$BUILD_SOURCEVERSION"
+                    test "$(git diff --name-status "$BUILD_SOURCEVERSION" "$HEAD")" = $'M\trequirements.txt'
+                    # Run the reviewed main tree plus only its verified manifest delta.
+                    git show "$HEAD:requirements.txt" > proposed
+                    python - <<'PY'
+                    import re
+                    from pathlib import Path
+                    from maintenance.updater import REQ
+                    old = Path("requirements.txt").read_bytes()
+                    new = Path("proposed").read_bytes()
+                    changed = [s for s in new.decode().splitlines() if (m := REQ.fullmatch(s)) and m[2]]
+                    prior = [s for s in old.decode().splitlines() if REQ.fullmatch(s)]
+                    if len(changed) != 1 or len(prior) != 1 or old.replace(prior[0].encode(), changed[0].encode(), 1) != new:
+                        raise SystemExit("Unapproved manifest delta")
+                    PY
+                    python -m pip install -r proposed pytest playwright
+                    python -m playwright install --with-deps chromium
+                  env:
+                    PR: ${{ parameters.pr }}
+                    HEAD: ${{ parameters.head }}
+                - bash: python -m pytest -q --tb=line -p no:cacheprovider maintenance/live_graph.py::test_delegated_me --junitxml="$(Agent.TempDirectory)/live.xml"
+                  env:
+                    CLIENT_ID: $(lab-client-id)
+                    CLIENT_SECRET: $(lab-client-secret)
+                    LAB_TENANT_ID: $(lab-tenant-id)
+                    LAB_USERNAME: $(lab-username)
+                    LAB_PASSWORD: $(lab-password)
+                    LAB_USER_OBJECT_ID: $(lab-user-object-id)
+                - task: PublishTestResults@2
+                  condition: always()
+                  inputs:
+                    testResultsFiles: '$(Agent.TempDirectory)/live.xml'
+                    failTaskOnFailedTests: true
+                    failTaskOnMissingResultsFile: true
+  - stage: Report
+    dependsOn: [Inspect, Live]
+    condition: and(always(), eq(dependencies.Inspect.result, 'Succeeded'))
+    variables:
+      sha: $[ stageDependencies.Inspect.Head.outputs['verified.sha'] ]
+      state: $[ iif(eq(dependencies.Live.result, 'Succeeded'), 'success', 'failure') ]
+    jobs:
+      - job: Status
+        pool: server
+        steps:
+          - task: InvokeRESTAPI@1
+            inputs:
+              connectionType: connectedServiceName
+              serviceConnection: maintenance-commit-status
+              method: POST
+              headers: '{"Content-Type":"application/json"}'
+              urlSuffix: statuses/$(sha)
+              body: '{"state":"$(state)","context":"maintenance/live-graph","target_url":"$(System.CollectionUri)$(System.TeamProjectId)/_build/results?buildId=$(Build.BuildId)"}'
