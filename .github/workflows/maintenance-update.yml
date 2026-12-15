@@ -1,0 +1,83 @@
+name: Maintain Flask identity dependency
+on: workflow_dispatch
+permissions:
+  contents: read
+  pull-requests: read
+concurrency:
+  group: maintenance-update
+  cancel-in-progress: false
+
+jobs:
+  plan:
+    if: >-
+      github.ref == 'refs/heads/main' && github.event.repository.default_branch == 'main' &&
+      ((github.repository == 'Azure-Samples/ms-identity-python-webapp' && !github.event.repository.fork) ||
+       (github.repository == 'hossnrabbit/ms-identity-python-webapp' && github.event.repository.fork && vars.FORK_VALIDATION == 'enabled'))
+    runs-on: ubuntu-latest
+    outputs:
+      status: ${{ steps.plan.outputs.status }}
+      digest: ${{ steps.plan.outputs.digest }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - id: plan
+        run: python3 maintenance/updater.py
+        env:
+          GH_TOKEN: ${{ github.token }}
+  validate:
+    needs: plan
+    if: needs.plan.outputs.status == 'update'
+    uses: ./.github/workflows/sample.yml
+    with:
+      digest: ${{ needs.plan.outputs.digest }}
+  publish:
+    needs: [plan, validate]
+    runs-on: ubuntu-latest
+    environment: maintenance-publication
+    env:
+      EXPECTED_APP: ${{ github.event.repository.fork && 'id4s-sample-maintenance-fork-test' || 'id4s-sample-maintenance-automation' }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - id: candidate
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DIGEST: ${{ needs.plan.outputs.digest }}
+        run: |
+          test "$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)" = "$GITHUB_SHA"
+          python3 maintenance/updater.py --apply
+          if git diff --quiet; then exit 0; fi
+          test "$(git diff --name-only)" = requirements.txt
+          echo "$DIGEST  requirements.txt" | sha256sum --check
+          git config user.name "${EXPECTED_APP}[bot]"
+          git config user.email "${EXPECTED_APP}[bot]@users.noreply.github.com"
+          git add -- requirements.txt
+          git commit -m 'Update Flask identity helper to verified source revision'
+      - id: app
+        if: steps.candidate.outputs.status == 'update'
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc
+        with:
+          client-id: ${{ vars.MAINTENANCE_APP_CLIENT_ID }}
+          private-key: ${{ secrets.MAINTENANCE_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: ms-identity-python-webapp
+          permission-contents: write
+          permission-pull-requests: write
+      - name: Push and open PR only in this repository
+        if: steps.candidate.outputs.status == 'update'
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          APP_SLUG: ${{ steps.app.outputs.app-slug }}
+          VERSION: ${{ steps.candidate.outputs.version }}
+          SOURCE: ${{ steps.candidate.outputs.source }}
+          RECOMMENDATION: ${{ steps.candidate.outputs.recommendation }}
+        run: |
+          test "$APP_SLUG" = "$EXPECTED_APP"
+          branch="maintenance/identity-$SOURCE"
+          git -c credential.helper= -c 'credential.helper=!gh auth git-credential' push origin "HEAD:refs/heads/$branch"
+          gh pr create --repo "$GITHUB_REPOSITORY" --base main --head "$branch" \
+            --title "Update Flask identity helper to $VERSION" \
+            --body "Validated against $GITHUB_SHA. [Maintainer recommendation](https://github.com/Azure-Samples/ms-identity-python/blob/$RECOMMENDATION/README.md); [source](https://github.com/Azure-Samples/ms-identity-python/commit/$SOURCE). [Validation run]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID). Protected live validation requires owner approval."
